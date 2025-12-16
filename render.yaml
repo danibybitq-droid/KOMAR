@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: crypto-scanner-bot
+    env: node
+    region: frankfurt
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TELEGRAM_TOKEN
+        sync: false
+      - key: MONGO_URI
+        sync: false
+      - key: SECRET_WORD
+        sync: false
+      - key: PROXY_URL
+        sync: false
+        optional: true
