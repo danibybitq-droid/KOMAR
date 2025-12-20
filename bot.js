@@ -2,13 +2,14 @@
 import "dotenv/config";
 import TelegramBot from "node-telegram-bot-api";
 import express from "express";
+import crypto from "node:crypto";
 
 import { startWsConnections, manageSubscription, unsubscribeAllForUser } from "./modules/wsManager.js";
 import { startCacheUpdater, registerUser, unregisterUser } from "./modules/scannerEngine.js";
 import { DEFAULTS as RAW_DEFAULTS, MODULE_NAMES, PRESETS } from "./modules/config.js";
 import * as binanceApi from "./api/binance.js";
 import * as bybitApi from "./api/bybit.js";
-import { loadUserSettings, saveUserSettings, loadKlineHistory, saveKlineHistory, ensureDbConnection, closeDbConnection } from "./modules/userManager.js";
+import { loadUserSettings, saveUserSettings, loadKlineHistory, saveKlineHistory, ensureDbConnection, closeDbConnection, tryAcquireLock, renewLock, releaseLock } from "./modules/userManager.js";
 import { getNextProxyAgent, testProxyConnection } from "./modules/proxyRotator.js"; 
 
 // ===== HTTP SERVER (Render healthcheck) =====
@@ -101,26 +102,105 @@ console.log("[TG] Запуск бота...");
 const bot = new TelegramBot(TOKEN, { 
   polling: {
     interval: 1000,
-    autoStart: true,
+    autoStart: false, // стартуем polling только после leader-lock (иначе ETELEGRAM 409 на Render при 2 инстансах)
     params: {
       timeout: 10
     }
   }
 });
 
-// Проверка бота
-bot.getMe().then(me => {
-  console.log(`✅ Бот запущен: @${me.username}`);
-}).catch(err => {
-  console.error("❌ Ошибка запуска бота:", err.message);
+// Проверка бота (без polling)
+try {
+  const me = await bot.getMe();
+  console.log(`✅ Бот инициализирован: @${me.username}`);
+} catch (err) {
+  console.error("❌ Ошибка инициализации бота:", err.message);
   if (err.message.includes("ETELEGRAM") || err.message.includes("403")) {
     console.error("⚠️ Возможные причины:");
-    console.error("1. Неверный TELEGRAM_TOKEN в .env файле");
-    console.error("2. Проблемы с прокси (попробуйте отключить прокси)");
-    console.error("3. Бот заблокирован или удален");
+    console.error("1. Неверный TELEGRAM_TOKEN");
+    console.error("2. Бот заблокирован или удален");
+    console.error("3. Проблемы с сетью");
   }
   process.exit(1);
-});
+}
+
+// ===== LEADER LOCK (чтобы не было 409 Conflict на Render) =====
+const LOCK_ID = "telegram_polling_lock";
+const LOCK_TTL_MS = 60_000;
+const LOCK_RENEW_EVERY_MS = 20_000;
+const LOCK_RETRY_EVERY_MS = 10_000;
+const OWNER_ID =
+  process.env.RENDER_INSTANCE_ID ||
+  process.env.HOSTNAME ||
+  crypto.randomUUID();
+
+let pollingStarted = false;
+let isLeader = false;
+let renewTimer = null;
+let retryTimer = null;
+
+async function startPollingSafely() {
+  if (pollingStarted) return;
+  await bot.startPolling();
+  pollingStarted = true;
+  console.log(`[TG] ✅ Polling started (leader=${OWNER_ID})`);
+}
+
+async function stopPollingSafely() {
+  try {
+    if (pollingStarted) {
+      await bot.stopPolling();
+    }
+  } catch {}
+  pollingStarted = false;
+}
+
+async function becomeLeader() {
+  isLeader = true;
+  await startPollingSafely();
+
+  if (renewTimer) clearInterval(renewTimer);
+  renewTimer = setInterval(async () => {
+    try {
+      const ok = await renewLock(LOCK_ID, OWNER_ID, LOCK_TTL_MS);
+      if (!ok) {
+        console.warn("[LOCK] ❌ Потеряли lock, останавливаем polling (чтобы не было 409)...");
+        isLeader = false;
+        await stopPollingSafely();
+        // Дальше будем пытаться стать лидером снова через retryTimer
+      }
+    } catch (e) {
+      console.warn(`[LOCK] renew warning: ${e.message}`);
+    }
+  }, LOCK_RENEW_EVERY_MS);
+}
+
+async function startLeaderElection() {
+  await ensureDbConnection();
+  const ok = await tryAcquireLock(LOCK_ID, OWNER_ID, LOCK_TTL_MS);
+  if (ok) {
+    console.log("[LOCK] ✅ Lock acquired, этот инстанс — лидер");
+    await becomeLeader();
+    return;
+  }
+
+  console.warn("[LOCK] ⚠️ Другой инстанс уже держит lock — запускаем сервис без polling и будем пробовать снова");
+  if (retryTimer) clearInterval(retryTimer);
+  retryTimer = setInterval(async () => {
+    if (isLeader) return;
+    try {
+      const ok2 = await tryAcquireLock(LOCK_ID, OWNER_ID, LOCK_TTL_MS);
+      if (ok2) {
+        console.log("[LOCK] ✅ Lock acquired после ожидания, становимся лидером");
+        await becomeLeader();
+      }
+    } catch (e) {
+      console.warn(`[LOCK] retry warning: ${e.message}`);
+    }
+  }, LOCK_RETRY_EVERY_MS);
+}
+
+await startLeaderElection();
 
 // ===== УПРАВЛЕНИЕ ПОЛЬЗОВАТЕЛЯМИ =====
 const userCache = new Map();
@@ -1422,7 +1502,10 @@ startCacheUpdater();
 process.on("SIGINT", async () => {
   console.log("\n[SHUTDOWN] Остановка бота...");
   try {
-    await bot.stopPolling();
+    if (renewTimer) clearInterval(renewTimer);
+    if (retryTimer) clearInterval(retryTimer);
+    await releaseLock(LOCK_ID, OWNER_ID);
+    await stopPollingSafely();
     await closeDbConnection();
     server?.close?.();
     console.log("[SHUTDOWN] ✅ Бот остановлен");
@@ -1435,7 +1518,10 @@ process.on("SIGINT", async () => {
 process.on("SIGTERM", async () => {
   console.log("\n[SHUTDOWN] Остановка бота...");
   try {
-    await bot.stopPolling();
+    if (renewTimer) clearInterval(renewTimer);
+    if (retryTimer) clearInterval(retryTimer);
+    await releaseLock(LOCK_ID, OWNER_ID);
+    await stopPollingSafely();
     await closeDbConnection();
     server?.close?.();
     console.log("[SHUTDOWN] ✅ Бот остановлен");
