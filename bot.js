@@ -1,6 +1,7 @@
 // bot.js — ФИНАЛЬНАЯ ВЕРСИЯ С УЛУЧШЕННОЙ ОБРАБОТКОЙ ПРОКСИ
 import "dotenv/config";
 import TelegramBot from "node-telegram-bot-api";
+import express from "express";
 
 import { startWsConnections, manageSubscription, unsubscribeAllForUser } from "./modules/wsManager.js";
 import { startCacheUpdater, registerUser, unregisterUser } from "./modules/scannerEngine.js";
@@ -10,16 +11,28 @@ import * as bybitApi from "./api/bybit.js";
 import { loadUserSettings, saveUserSettings, loadKlineHistory, saveKlineHistory, ensureDbConnection, closeDbConnection } from "./modules/userManager.js";
 import { getNextProxyAgent, testProxyConnection } from "./modules/proxyRotator.js"; 
 
+// ===== HTTP SERVER (Render healthcheck) =====
+// Render Web Service ожидает, что процесс будет слушать PORT.
+// Этот сервер нужен только для healthcheck/пинга (бот продолжает работать как обычно).
+const app = express();
+app.get("/", (_req, res) => res.status(200).send("OK"));
+app.get("/healthz", (_req, res) => res.status(200).json({ ok: true }));
+
+const PORT = Number(process.env.PORT) || 3000;
+const server = app.listen(PORT, "0.0.0.0", () => {
+  console.log(`[HTTP] ✅ Health server listening on :${PORT}`);
+});
+
 // ===== ПРОВЕРКА ПЕРЕМЕННЫХ ОКРУЖЕНИЯ =====
 if (!process.env.TELEGRAM_TOKEN) {
-  console.error("❌ ОШИБКА: TELEGRAM_TOKEN не найден в .env файле!");
-  console.error("Создайте файл .env и добавьте: TELEGRAM_TOKEN=ваш_токен");
+  console.error("❌ ОШИБКА: TELEGRAM_TOKEN не найден в переменных окружения!");
+  console.error("Добавьте TELEGRAM_TOKEN в Environment Variables (локально — в .env).");
   process.exit(1);
 }
 
 if (!process.env.MONGO_URI) {
-  console.error("❌ ОШИБКА: MONGO_URI не найден в .env файле!");
-  console.error("Создайте файл .env и добавьте: MONGO_URI=mongodb://localhost:27017/komar_bot_db");
+  console.error("❌ ОШИБКА: MONGO_URI не найден в переменных окружения!");
+  console.error("Добавьте MONGO_URI в Environment Variables (локально — в .env).");
   process.exit(1);
 }
 
@@ -30,7 +43,7 @@ const PROXY_URL = process.env.PROXY_URL || "";
 // Проверка секретного слова
 if (!SECRET_WORD || SECRET_WORD.trim() === "") {
   console.error("❌ КРИТИЧЕСКАЯ ОШИБКА: SECRET_WORD не установлен!");
-  console.error("Установите SECRET_WORD в .env файле для безопасности бота.");
+  console.error("Установите SECRET_WORD в переменных окружения (локально — в .env) для безопасности бота.");
   process.exit(1);
 }
 
@@ -1411,6 +1424,7 @@ process.on("SIGINT", async () => {
   try {
     await bot.stopPolling();
     await closeDbConnection();
+    server?.close?.();
     console.log("[SHUTDOWN] ✅ Бот остановлен");
   } catch (e) {
     console.error("[SHUTDOWN] Ошибка:", e.message);
@@ -1423,6 +1437,7 @@ process.on("SIGTERM", async () => {
   try {
     await bot.stopPolling();
     await closeDbConnection();
+    server?.close?.();
     console.log("[SHUTDOWN] ✅ Бот остановлен");
   } catch (e) {
     console.error("[SHUTDOWN] Ошибка:", e.message);
