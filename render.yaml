@@ -1,20 +1,11 @@
 services:
-  - type: web
-    name: crypto-scanner-bot
-    env: node
-    region: frankfurt
+  - type: worker
+    name: atm-pro-telegram-bot
+    runtime: node
     plan: free
     buildCommand: npm install
-    startCommand: npm start
+    startCommand: node bot.js
+    autoDeploy: true
     envVars:
       - key: NODE_ENV
         value: production
-      - key: TELEGRAM_TOKEN
-        sync: false
-      - key: MONGO_URI
-        sync: false
-      - key: SECRET_WORD
-        sync: false
-      - key: PROXY_URL
-        sync: false
-        optional: true
