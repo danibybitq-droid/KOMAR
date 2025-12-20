@@ -69,6 +69,58 @@ export async function closeDbConnection() {
   }
 }
 
+// ===== DISTRIBUTED LOCKS (leader election) =====
+// Нужны, чтобы гарантировать только один активный long-polling (getUpdates) на TELEGRAM_TOKEN.
+// Telegram допускает только один polling-процесс; второй получает 409 Conflict.
+const LOCKS_COLLECTION = "locks";
+
+export async function tryAcquireLock(lockId, owner, ttlMs = 60_000) {
+  await ensureDbConnection();
+  const locks = db.collection(LOCKS_COLLECTION);
+  const now = new Date();
+  const expiresAt = new Date(Date.now() + ttlMs);
+
+  // 1) Попытка "перехватить" существующий истёкший lock (или продлить свой).
+  const upd = await locks.updateOne(
+    { _id: lockId, $or: [{ expiresAt: { $lte: now } }, { owner }] },
+    { $set: { owner, expiresAt, updatedAt: now }, $setOnInsert: { createdAt: now } }
+  );
+  if (upd.matchedCount === 1) return true;
+
+  // 2) Если lock ещё не существует — пробуем создать.
+  try {
+    await locks.insertOne({ _id: lockId, owner, expiresAt, createdAt: now, updatedAt: now });
+    return true;
+  } catch (e) {
+    // Дубликат = кто-то другой уже создал/держит.
+    if (e?.code === 11000) return false;
+    throw e;
+  }
+}
+
+export async function renewLock(lockId, owner, ttlMs = 60_000) {
+  await ensureDbConnection();
+  const locks = db.collection(LOCKS_COLLECTION);
+  const now = new Date();
+  const expiresAt = new Date(Date.now() + ttlMs);
+
+  const upd = await locks.updateOne(
+    { _id: lockId, owner },
+    { $set: { expiresAt, updatedAt: now } }
+  );
+  return upd.matchedCount === 1;
+}
+
+export async function releaseLock(lockId, owner) {
+  try {
+    await ensureDbConnection();
+    const locks = db.collection(LOCKS_COLLECTION);
+    await locks.deleteOne({ _id: lockId, owner });
+  } catch (e) {
+    console.warn(`[LOCK] release warning: ${e.message}`);
+  }
+}
+
 
 // 
 export async function loadUserSettings(userId, defaults = {}) {
